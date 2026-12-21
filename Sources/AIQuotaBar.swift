@@ -43,11 +43,16 @@ struct ProviderData {
     var d30Cost: Double = 0
     var d30Tokens: Int = 0
     var daily14: [DailyPoint] = []
+
+    var isAvailable: Bool {
+        session5h != nil || weekly != nil || d30Cost > 0 || d30Tokens > 0
+    }
 }
 
 enum QuotaTab: String, CaseIterable {
     case agy = "Antigravity"
     case codex = "Codex"
+    case claude = "Claude"
     case all = "Overview"
 }
 
@@ -77,6 +82,7 @@ func fmtTokens(_ count: Int) -> String {
 final class QuotaStore: ObservableObject {
     @Published var codex = ProviderData()
     @Published var agy = ProviderData()
+    @Published var claude = ProviderData()
     @Published var lastUpdated: Date?
     @Published var isRefreshing = false
     @Published var tab: QuotaTab = .agy
@@ -93,9 +99,20 @@ final class QuotaStore: ObservableObject {
     }
 
     var menuBarImage: NSImage {
-        let c = codex.session5h.map { "\($0.leftPercent)%" } ?? "--"
-        let a = agy.session5h.map { "\($0.leftPercent)%" } ?? "--"
-        return renderMenuBarBadge(codexText: c, agyText: a)
+        var items: [(String, NSColor)] = []
+        if codex.isAvailable || (!agy.isAvailable && !claude.isAvailable) {
+            let c = codex.session5h.map { "\($0.leftPercent)%" } ?? "--"
+            items.append((c, NSColor.white))
+        }
+        if agy.isAvailable || (!codex.isAvailable && !claude.isAvailable) {
+            let a = agy.session5h.map { "\($0.leftPercent)%" } ?? "--"
+            items.append((a, NSColor(calibratedRed: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)))
+        }
+        if claude.isAvailable {
+            let cl = claude.session5h.map { "\($0.leftPercent)%" } ?? "--"
+            items.append((cl, NSColor(calibratedRed: 0.85, green: 0.47, blue: 0.34, alpha: 1.0)))
+        }
+        return renderMenuBarBadge(items: items)
     }
 
     func refresh() {
@@ -104,16 +121,23 @@ final class QuotaStore: ObservableObject {
         Task.detached(priority: .userInitiated) {
             async let cUsage = Self.fetchUsage(provider: "codex")
             async let aUsage = Self.fetchUsage(provider: "antigravity")
+            async let clUsage = Self.fetchUsage(provider: "claude")
             async let cCost = Self.fetchCost(provider: "codex")
             async let aCost = Self.fetchCost(provider: "antigravity")
+            async let clCost = Self.fetchCost(provider: "claude")
 
-            let (cu, au, cc, ac) = await (cUsage, aUsage, cCost, aCost)
-            let codexData = Self.mergeCodex(usage: cu, cost: cc)
+            let (cu, au, clu, cc, ac, clc) = await (cUsage, aUsage, clUsage, cCost, aCost, clCost)
+            let codexData = Self.mergeStandard(usage: cu, cost: cc, defaultPlan: nil)
             let agyData = Self.mergeAgy(usage: au, cost: ac)
+            let claudeData = Self.mergeStandard(usage: clu, cost: clc, defaultPlan: "Claude")
 
             await MainActor.run {
                 self.codex = codexData
                 self.agy = agyData
+                self.claude = claudeData
+                if self.tab == .claude && !claudeData.isAvailable {
+                    self.tab = .agy
+                }
                 self.lastUpdated = Date()
                 self.isRefreshing = false
             }
@@ -222,12 +246,12 @@ final class QuotaStore: ObservableObject {
         d.daily14 = buildDaily14(from: cost)
     }
 
-    nonisolated private static func mergeCodex(usage: [String: Any]?, cost: [String: Any]?) -> ProviderData {
+    nonisolated private static func mergeStandard(usage: [String: Any]?, cost: [String: Any]?, defaultPlan: String?) -> ProviderData {
         var d = ProviderData()
         if let u = usage?["usage"] as? [String: Any] {
             d.session5h = parseWindow(u["primary"] as? [String: Any])
             d.weekly = parseWindow(u["secondary"] as? [String: Any])
-            d.plan = (u["loginMethod"] as? String)?.capitalized
+            d.plan = (u["loginMethod"] as? String)?.capitalized ?? defaultPlan
         }
         applyCost(&d, cost: cost)
         return d
@@ -273,26 +297,26 @@ extension Color {
     }
 }
 
-func renderMenuBarBadge(codexText: String, agyText: String) -> NSImage {
+func renderMenuBarBadge(items: [(String, NSColor)]) -> NSImage {
     let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     let sepFont = NSFont.systemFont(ofSize: 12, weight: .regular)
 
     let str = NSMutableAttributedString()
-    str.append(NSAttributedString(string: codexText, attributes: [
-        .font: font,
-        .foregroundColor: NSColor.white
-    ]))
-    str.append(NSAttributedString(string: " · ", attributes: [
-        .font: sepFont,
-        .foregroundColor: NSColor.white.withAlphaComponent(0.45)
-    ]))
-    str.append(NSAttributedString(string: agyText, attributes: [
-        .font: font,
-        .foregroundColor: NSColor(calibratedRed: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)
-    ]))
+    for (idx, item) in items.enumerated() {
+        if idx > 0 {
+            str.append(NSAttributedString(string: " · ", attributes: [
+                .font: sepFont,
+                .foregroundColor: NSColor.white.withAlphaComponent(0.45)
+            ]))
+        }
+        str.append(NSAttributedString(string: item.0, attributes: [
+            .font: font,
+            .foregroundColor: item.1
+        ]))
+    }
 
     let sz = str.size()
-    let width = ceil(sz.width) + 2
+    let width = max(24, ceil(sz.width) + 2)
     let height: CGFloat = 18
 
     let img = NSImage(size: NSSize(width: width, height: height))
@@ -477,11 +501,36 @@ struct PopoverView: View {
     }
 
     private var combinedDaily: [DailyPoint] {
-        let a = store.agy.daily14
-        let c = store.codex.daily14
-        guard a.count == c.count, !a.isEmpty else { return a.isEmpty ? c : a }
-        return zip(a, c).map { p1, p2 in
-            DailyPoint(id: p1.id, label: p1.label, cost: p1.cost + p2.cost, tokens: p1.tokens + p2.tokens)
+        let sources = [store.agy.daily14, store.codex.daily14, store.claude.daily14].filter { !$0.isEmpty }
+        guard let first = sources.first else { return [] }
+        return first.indices.map { i in
+            let cost = sources.reduce(0.0) { $0 + (i < $1.count ? $1[i].cost : 0) }
+            let tok = sources.reduce(0) { $0 + (i < $1.count ? $1[i].tokens : 0) }
+            return DailyPoint(id: first[i].id, label: first[i].label, cost: cost, tokens: tok)
+        }
+    }
+
+    private var activeProvider: ProviderData {
+        switch store.tab {
+        case .codex: return store.codex
+        case .claude: return store.claude
+        default: return store.agy
+        }
+    }
+
+    private var cardBorderColor: Color {
+        switch store.tab {
+        case .agy: return Color(hex: 0x34A853).opacity(0.35)
+        case .claude: return Color(hex: 0xD97757).opacity(0.4)
+        default: return Color.white.opacity(0.1)
+        }
+    }
+
+    private var chartBarColor: Color {
+        switch store.tab {
+        case .codex: return Color(hex: 0xE4E4E7)
+        case .claude: return Color(hex: 0xD97757)
+        default: return Color(hex: 0x34A853)
         }
     }
 
@@ -490,6 +539,9 @@ struct PopoverView: View {
             HStack(spacing: 4) {
                 tabButton(.agy, logo: "google")
                 tabButton(.codex, logo: "openai_bw")
+                if store.claude.isAvailable {
+                    tabButton(.claude, logo: "claude")
+                }
                 tabButton(.all, logo: nil)
             }
             .padding(3)
@@ -510,14 +562,27 @@ struct PopoverView: View {
                         window: store.agy.session5h,
                         colors: [Color(hex: 0x34A853), Color(hex: 0x6EE77D)]
                     )
+                    if store.claude.isAvailable {
+                        Divider().overlay(Color.white.opacity(0.07))
+                        meterRow(
+                            title: "Claude 5h · \(store.claude.session5h.map { "\($0.leftPercent)% left" } ?? "--")",
+                            right: store.claude.session5h?.resetLabel ?? "",
+                            window: store.claude.session5h,
+                            colors: [Color(hex: 0xD97757), Color(hex: 0xF2A689)]
+                        )
+                    }
                 } else {
-                    let p = store.tab == .codex ? store.codex : store.agy
-                    let grad5 = store.tab == .codex
-                        ? [Color(hex: 0xD4D4D8), .white]
-                        : [Color(hex: 0x34A853), Color(hex: 0x6EE77D)]
-                    let gradW = store.tab == .codex
-                        ? [Color(hex: 0x71717A), Color(hex: 0xE4E4E7)]
-                        : [Color(hex: 0x4285F4), Color(hex: 0x34A853)]
+                    let p = activeProvider
+                    let grad5: [Color] = switch store.tab {
+                    case .codex: [Color(hex: 0xD4D4D8), .white]
+                    case .claude: [Color(hex: 0xD97757), Color(hex: 0xF2A689)]
+                    default: [Color(hex: 0x34A853), Color(hex: 0x6EE77D)]
+                    }
+                    let gradW: [Color] = switch store.tab {
+                    case .codex: [Color(hex: 0x71717A), Color(hex: 0xE4E4E7)]
+                    case .claude: [Color(hex: 0xB85C3E), Color(hex: 0xD97757)]
+                    default: [Color(hex: 0x4285F4), Color(hex: 0x34A853)]
+                    }
 
                     meterRow(
                         title: "5-hour · \(p.session5h.map { "\($0.leftPercent)% left" } ?? "--")",
@@ -538,16 +603,16 @@ struct PopoverView: View {
             .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(store.tab == .agy ? Color(hex: 0x34A853).opacity(0.35) : Color.white.opacity(0.1), lineWidth: 1)
+                    .stroke(cardBorderColor, lineWidth: 1)
             )
 
             if store.tab == .all {
                 HStack(spacing: 8) {
-                    StatTile(label: "Combined Today", value: fmtUSD(store.codex.todayCost + store.agy.todayCost))
-                    StatTile(label: "Combined 30d", value: fmtUSD(store.codex.d30Cost + store.agy.d30Cost))
+                    StatTile(label: "Combined Today", value: fmtUSD(store.codex.todayCost + store.agy.todayCost + store.claude.todayCost))
+                    StatTile(label: "Combined 30d", value: fmtUSD(store.codex.d30Cost + store.agy.d30Cost + store.claude.d30Cost))
                 }
             } else {
-                let p = store.tab == .codex ? store.codex : store.agy
+                let p = activeProvider
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
                         StatTile(label: "Today", value: fmtUSD(p.todayCost))
@@ -561,8 +626,8 @@ struct PopoverView: View {
             }
 
             DailyBarChart(
-                points: store.tab == .codex ? store.codex.daily14 : (store.tab == .agy ? store.agy.daily14 : combinedDaily),
-                barColor: store.tab == .codex ? Color(hex: 0xE4E4E7) : Color(hex: 0x34A853),
+                points: store.tab == .all ? combinedDaily : activeProvider.daily14,
+                barColor: chartBarColor,
                 store: store
             )
 

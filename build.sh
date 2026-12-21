@@ -10,6 +10,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$ROOT/assets/openai_bw.png" "$APP/Contents/Resources/"
 cp "$ROOT/assets/google.png" "$APP/Contents/Resources/"
+cp "$ROOT/assets/claude.png" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
